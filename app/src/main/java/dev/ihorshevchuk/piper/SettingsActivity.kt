@@ -5,6 +5,7 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.Log
@@ -27,9 +28,9 @@ import java.io.File
 
 /**
  * Settings screen (it replaces the old About screen): the Voice
- * format picker on TOP, then Import Model from Files, then Credits &
- * Legal, engine status, app version and feedback, plus the Voice
- * Licenses entry.
+ * format picker on TOP, then the Streaming voices section, then
+ * Import Model from Files, then Credits & Legal, engine status, app
+ * version and feedback, plus the Voice Licenses entry.
  *
  * The engine status row shows whether Piper is the system's selected
  * TTS engine, with a button to the system TTS settings when it is not.
@@ -47,14 +48,10 @@ class SettingsActivity : Activity() {
         }
 
         addVoiceFormatSection(root)
+        addStreamingSection(root)
         addImportSection(root)
 
-        root.addView(TextView(this).apply {
-            text = getString(R.string.credits_and_legal)
-            setTypeface(typeface, Typeface.BOLD)
-            textSize = 18f
-            setPadding(0, dp(16), 0, dp(8))
-        })
+        root.addView(sectionHeader(R.string.credits_and_legal, topPaddingDp = 16))
         for ((titleRes, descRes, url) in CREDITS) {
             addCredit(root,
                 getString(titleRes), getString(descRes), url)
@@ -108,12 +105,7 @@ class SettingsActivity : Activity() {
      */
     private fun addVoiceFormatSection(root: LinearLayout) {
         val store = VoiceFormatStore(this)
-        root.addView(TextView(this).apply {
-            text = getString(R.string.voice_format)
-            setTypeface(typeface, Typeface.BOLD)
-            textSize = 18f
-            setPadding(0, 0, 0, dp(8))
-        })
+        root.addView(sectionHeader(R.string.voice_format, topPaddingDp = 0))
         val formats = listOf(VoiceFormat.STANDARD, VoiceFormat.COMPACT)
         val labels = listOf(
             getString(R.string.voice_format_standard),
@@ -143,24 +135,25 @@ class SettingsActivity : Activity() {
             textSize = 14f
             setPadding(0, dp(4), 0, 0)
         })
-        addStreamingSection(root)
     }
 
     /**
-     * Streaming voices switch, directly under the Voice format
-     * section: on unless the user opted out. The engine picks split
-     * vs single-file synthesis by file presence, so flipping the
-     * switch also renames the installed split pairs in or out of the
-     * engine's view (see StreamingPairSwitch); the rename runs off
-     * the main thread and takes effect on the next voice load.
+     * Streaming voices section, separate from Voice format above it:
+     * its own header, then the switch (on unless the user opted
+     * out). The switch carries no visible label of its own - the
+     * header is the label - but keeps it as its content description
+     * so accessibility still names the control. The engine picks
+     * split vs single-file synthesis by file presence, so flipping
+     * the switch also renames the installed split pairs in or out of
+     * the engine's view (see StreamingPairSwitch); the rename runs
+     * off the main thread and takes effect on the next voice load.
      */
     private fun addStreamingSection(root: LinearLayout) {
         val store = StreamingVoicesStore(this)
+        root.addView(sectionHeader(R.string.streaming_voices, topPaddingDp = 16))
         root.addView(Switch(this).apply {
-            text = getString(R.string.streaming_voices)
-            textSize = 16f
+            contentDescription = getString(R.string.streaming_voices)
             isChecked = store.enabled
-            setPadding(0, dp(12), 0, 0)
             setOnCheckedChangeListener { _, checked ->
                 store.setEnabled(checked)
                 val voicesDir = File(filesDir, FileVoiceStore.VOICES_DIR_NAME)
@@ -232,6 +225,18 @@ class SettingsActivity : Activity() {
                 Toast.LENGTH_LONG).show()
         }
     }
+
+    /** Bold section header, announced as a heading where supported. */
+    private fun sectionHeader(textRes: Int, topPaddingDp: Int): TextView =
+        TextView(this).apply {
+            text = getString(textRes)
+            setTypeface(typeface, Typeface.BOLD)
+            textSize = 18f
+            setPadding(0, dp(topPaddingDp), 0, dp(8))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                setAccessibilityHeading(true)
+            }
+        }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
