@@ -12,7 +12,6 @@ import dev.ihorshevchuk.piper.engine.PiperEngine
 import dev.ihorshevchuk.piper.utils.SpeedCurve
 import java.io.File
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
@@ -22,12 +21,18 @@ import kotlin.concurrent.thread
  * into the app): BIND_TEXT_TO_SPEECH_SERVICE permission, TTS_SERVICE
  * intent-filter, and the android.speech.tts meta-data pointing at tts_engine.xml.
  *
- * Threading: the framework calls onSynthesizeText on a binder thread.
- * PiperEngine serializes native calls on its own engine thread, and all
- * engine access here is additionally guarded by [engineLock] so voice
- * switches never race synthesis. onStop never takes the lock - it only
- * flips [stopRequested] and pokes the engine's own cancel flag, so a stop
- * request is honored between sentences and between audio chunks.
+ * Threading: the framework calls onSynthesizeText on a binder thread,
+ * and a new request can arrive while a previous utterance is still
+ * synthesizing under [engineLock]. PiperEngine serializes native calls
+ * on its own engine thread, and all engine access here is additionally
+ * guarded by [engineLock] so voice switches never race synthesis.
+ * Delivery is gated per request by [SynthesisGate]: beginning a request
+ * supersedes earlier ones, and onStop invalidates the current one, so
+ * a stopped or superseded utterance stops delivering between audio
+ * chunks instead of resuming when the next request arrives. onStop
+ * never takes [engineLock] - it only invalidates the gate and pokes the
+ * engine's own cancel flag, so a stop request is honored between
+ * sentences and between audio chunks.
  */
 class PiperTtsService : TextToSpeechService() {
 
@@ -48,7 +53,20 @@ class PiperTtsService : TextToSpeechService() {
 
     @Volatile
     private var currentLocale: Locale = Locale.getDefault()
-    private val stopRequested = AtomicBoolean(false)
+
+    private val synthesisGate = SynthesisGate()
+
+    /**
+     * Serializes gate transitions with the matching engine cancel poke.
+     * PiperEngine.synthesize clears the engine's cancel flag at entry,
+     * so the poke must be ordered against gate transitions: a cancel
+     * issued for a superseded or stopped generation must never land
+     * after a newer generation has started synthesizing, or it would
+     * truncate the newer utterance. Holding this lock across
+     * begin/stop + cancel gives that ordering; it is only ever held
+     * briefly and never while taking [engineLock].
+     */
+    private val gateLock = Any()
 
     @Volatile
     private var espeakDataDir: File? = null
@@ -91,8 +109,29 @@ class PiperTtsService : TextToSpeechService() {
     // Synthesis
     // ------------------------------------------------------------------
 
+    /**
+     * Begins a new synthesis generation, superseding any utterance still
+     * synthesizing, and pokes the engine cancel flag so the superseded
+     * utterance also stops synthesizing between sentences instead of
+     * holding [engineLock] to completion. The new generation's own
+     * synthesize call clears the flag again at entry.
+     */
+    private fun beginSynthesisRequest(): Long = synchronized(gateLock) {
+        val token = synthesisGate.beginRequest()
+        engine?.cancel()
+        token
+    }
+
+    /** Stops the current generation, if any; future requests are unaffected. */
+    private fun stopCurrentSynthesis() {
+        synchronized(gateLock) {
+            synthesisGate.requestStop()
+            engine?.cancel()
+        }
+    }
+
     override fun onSynthesizeText(request: SynthesisRequest, callback: SynthesisCallback) {
-        stopRequested.set(false)
+        val token = beginSynthesisRequest()
         val text = request.charSequenceText?.toString().orEmpty()
         if (text.isBlank()) {
             callback.done()
@@ -118,7 +157,8 @@ class PiperTtsService : TextToSpeechService() {
             val lengthScale = SpeedCurve.lengthScaleForAndroidSpeechRate(request.speechRate)
 
             synchronized(engineLock) {
-                if (stopRequested.get()) {
+                if (!synthesisGate.shouldDeliver(token)) {
+                    // Stopped or superseded while waiting for the lock.
                     callback.done()
                     return
                 }
@@ -136,16 +176,27 @@ class PiperTtsService : TextToSpeechService() {
                     return
                 }
                 val options = eng.defaultSynthesizeOptions().copy(lengthScale = lengthScale)
+                if (!synthesisGate.shouldDeliver(token)) {
+                    // Stopped or superseded during voice load / start.
+                    callback.done()
+                    return
+                }
                 val chunkLimit = callback.maxBufferSize.takeIf { it > 0 } ?: 8192
                 var streaming = true
                 // PiperEngine.synthesize splits into sentences internally
                 // (piper-utils SentenceSplitter) and
                 // skips a failed sentence instead of aborting the utterance.
                 eng.synthesize(text, options, onSamples = { samples ->
-                    if (!streaming || stopRequested.get() || !callback.hasStarted()) return@synthesize
+                    if (!streaming || !synthesisGate.shouldDeliver(token) ||
+                        !callback.hasStarted()
+                    ) {
+                        return@synthesize
+                    }
                     val pcm = PcmConverter.floatToPcm16Bytes(samples)
                     var offset = 0
-                    while (offset < pcm.size && !stopRequested.get() && callback.hasStarted()) {
+                    while (offset < pcm.size && synthesisGate.shouldDeliver(token) &&
+                        callback.hasStarted()
+                    ) {
                         val n = minOf(chunkLimit, pcm.size - offset)
                         if (callback.audioAvailable(pcm, offset, n) != TextToSpeech.SUCCESS) {
                             streaming = false
@@ -179,11 +230,11 @@ class PiperTtsService : TextToSpeechService() {
     }
 
     override fun onStop() {
-        // Prompt: no locks. The synthesis loop checks this between chunks
-        // and sentences; the engine's own cancel flag stops it between
-        // sentences even mid-utterance.
-        stopRequested.set(true)
-        engine?.cancel()
+        // Prompt: never takes engineLock. The synthesis loop checks the
+        // gate between chunks; the engine's own cancel flag stops it
+        // between sentences even mid-utterance. A stop with nothing
+        // active does not cancel a request that begins afterwards.
+        stopCurrentSynthesis()
     }
 
     override fun onTrimMemory(level: Int) {
@@ -195,7 +246,7 @@ class PiperTtsService : TextToSpeechService() {
     }
 
     override fun onDestroy() {
-        stopRequested.set(true)
+        stopCurrentSynthesis()
         preloadThread?.interrupt()
         synchronized(engineLock) {
             try {
