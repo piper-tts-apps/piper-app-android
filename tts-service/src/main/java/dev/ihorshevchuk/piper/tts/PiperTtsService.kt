@@ -9,6 +9,7 @@ import android.speech.tts.Voice
 import android.util.Log
 import dev.ihorshevchuk.piper.engine.PiperCreateOptions
 import dev.ihorshevchuk.piper.engine.PiperEngine
+import dev.ihorshevchuk.piper.utils.SpeechMarker
 import dev.ihorshevchuk.piper.utils.SpeedCurve
 import java.io.File
 import java.util.Locale
@@ -183,28 +184,52 @@ class PiperTtsService : TextToSpeechService() {
                 }
                 val chunkLimit = callback.maxBufferSize.takeIf { it > 0 } ?: 8192
                 var streaming = true
-                // PiperEngine.synthesize splits into sentences internally
-                // (piper-utils SentenceSplitter) and
-                // skips a failed sentence instead of aborting the utterance.
-                eng.synthesize(text, options, onSamples = { samples ->
-                    if (!streaming || !synthesisGate.shouldDeliver(token) ||
-                        !callback.hasStarted()
-                    ) {
-                        return@synthesize
-                    }
-                    val pcm = PcmConverter.floatToPcm16Bytes(samples)
-                    var offset = 0
-                    while (offset < pcm.size && synthesisGate.shouldDeliver(token) &&
+                val onSamples: (FloatArray) -> Unit = { samples ->
+                    if (streaming && synthesisGate.shouldDeliver(token) &&
                         callback.hasStarted()
                     ) {
-                        val n = minOf(chunkLimit, pcm.size - offset)
-                        if (callback.audioAvailable(pcm, offset, n) != TextToSpeech.SUCCESS) {
-                            streaming = false
-                            return@synthesize
+                        val pcm = PcmConverter.floatToPcm16Bytes(samples)
+                        var offset = 0
+                        while (offset < pcm.size && synthesisGate.shouldDeliver(token) &&
+                            callback.hasStarted()
+                        ) {
+                            val n = minOf(chunkLimit, pcm.size - offset)
+                            if (callback.audioAvailable(pcm, offset, n) != TextToSpeech.SUCCESS) {
+                                streaming = false
+                                break
+                            }
+                            offset += n
                         }
-                        offset += n
                     }
-                })
+                }
+                // Range callbacks for read-aloud highlighting: sentence
+                // and word markers become rangeStart(start, end, frame)
+                // with ranges into the exact request text. Gated like
+                // audio, so a stopped or superseded utterance reports no
+                // further ranges.
+                val ranges = RangeStartDispatcher(text.length) { start, end, frame ->
+                    if (synthesisGate.shouldDeliver(token) && callback.hasStarted()) {
+                        callback.rangeStart(start, end, frame)
+                    }
+                }
+                val onMarkers: (List<SpeechMarker>) -> Unit =
+                    { markers ->
+                        if (synthesisGate.shouldDeliver(token)) ranges.dispatch(markers)
+                    }
+                // PiperEngine splits into sentences internally
+                // (piper-utils SentenceSplitter) and
+                // skips a failed sentence instead of aborting the utterance.
+                if (SsmlRequestDetector.isSsml(text)) {
+                    eng.synthesizeSsml(
+                        text,
+                        speakerId = options.speakerId,
+                        onSamples = onSamples,
+                        onMarkers = onMarkers,
+                        baseOptions = options
+                    )
+                } else {
+                    eng.synthesize(text, options, onSamples = onSamples, onMarkers = onMarkers)
+                }
                 callback.done()
             }
         } catch (e: Exception) {
