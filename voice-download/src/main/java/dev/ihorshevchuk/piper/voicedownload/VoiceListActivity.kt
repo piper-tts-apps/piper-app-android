@@ -41,6 +41,15 @@ import java.util.Locale
  *   [VoiceListContract.ACTION_MANAGE_VOICES], as before): installed /
  *   available / all filter + search over the whole catalog.
  *
+ * Installed voices the catalog does not list (imported from files, or
+ * removed from the catalog) appear as installed-only rows in both
+ * modes - see [InstalledVoices.withInstalledOnly] - with the
+ * installed actions (preview, set active, delete, detail on tap) and
+ * no download or streamed-sample action, since they have no catalog
+ * URLs. They also list when the catalog fails to load, so an
+ * imported voice stays reachable offline; the load error still
+ * shows in the status line.
+ *
  * Rows: download with a circular progress
  * ring that IS the cancel control (tap it to cancel), delete,
  * set-active, preview (installed voices synthesize the sample locally),
@@ -77,7 +86,10 @@ class VoiceListActivity : Activity() {
     /** Canonical language code in language mode; null in browse mode. */
     private var languageCode: String? = null
     private var allEntries: List<VoiceCatalogEntry> = emptyList()
+    private var installedVoices: List<InstalledVoice> = emptyList()
     private var installedKeys: Set<String> = emptySet()
+    /** True once a catalog load has finished, successfully or not. */
+    private var catalogLoadFinished = false
     private var filterMode: VoiceFilterMode = VoiceFilterMode.ALL
     private var query: String = ""
     private val rowState = mutableMapOf<String, RowOverlay>()
@@ -111,9 +123,10 @@ class VoiceListActivity : Activity() {
         super.onResume()
         // Returning from Settings (or a detail screen) can change the
         // Voice format and the installed set: rebind so sizes and row
-        // states follow.
-        if (::adapter.isInitialized && allEntries.isNotEmpty()) {
-            installedKeys = manager.installedKeys()
+        // states follow. Also after a failed catalog load, when the
+        // list holds installed-only rows only.
+        if (::adapter.isInitialized && catalogLoadFinished) {
+            refreshInstalled()
             applyFilter()
         }
     }
@@ -253,12 +266,20 @@ class VoiceListActivity : Activity() {
                 val entries = manager.fetchCatalog(forceRefresh)
                 runOnUiThread {
                     allEntries = entries
-                    installedKeys = manager.installedKeys()
+                    catalogLoadFinished = true
+                    refreshInstalled()
                     applyFilter()
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "catalog load failed", e)
                 runOnUiThread {
+                    // Installed voices still list (as installed-only
+                    // rows) so they stay previewable and deletable
+                    // without a catalog; the error goes in the status
+                    // line after applyFilter, which would overwrite it.
+                    catalogLoadFinished = true
+                    refreshInstalled()
+                    applyFilter()
                     val msg = getString(
                         R.string.voice_list_catalog_error, e.message ?: "?"
                     )
@@ -269,12 +290,45 @@ class VoiceListActivity : Activity() {
         }.apply { isDaemon = true; start() }
     }
 
+    /**
+     * Re-reads the installed set: keys for row state, plus the
+     * config fields and on-disk sizes installed-only rows are built
+     * from.
+     */
+    private fun refreshInstalled() {
+        val infos = try {
+            FileVoiceStore(voicesDir).listVoices()
+        } catch (e: Exception) {
+            Log.w(TAG, "listing installed voices failed", e)
+            emptyList()
+        }
+        installedVoices = infos.map { info ->
+            InstalledVoices.fromFiles(
+                info.name, info.configFile, installedSizeBytes(info.name)
+            )
+        }
+        installedKeys = installedVoices.map { it.name }.toSet()
+    }
+
+    /** On-disk size of every file form a voice can take. */
+    private fun installedSizeBytes(name: String): Long =
+        listOf(
+            File(voicesDir, "$name.onnx"),
+            File(voicesDir, "$name.onnx.json"),
+            File(voicesDir, FileVoiceStore.encoderFileName(name)),
+            File(voicesDir, FileVoiceStore.decoderFileName(name))
+        ).sumOf { if (it.isFile) it.length() else 0L }
+
     private fun applyFilter() {
         val code = languageCode
+        // Catalog entries plus installed-only rows for installed
+        // voices the catalog does not list, so the per-language list
+        // contains every voice its installed-language group counted.
+        val entries = InstalledVoices.withInstalledOnly(allEntries, installedVoices)
         val filtered = if (code != null) {
-            VoiceListFilter.voicesForLanguage(allEntries, code)
+            VoiceListFilter.voicesForLanguage(entries, code)
         } else {
-            VoiceListFilter.filter(allEntries, installedKeys, filterMode, query)
+            VoiceListFilter.filter(entries, installedKeys, filterMode, query)
         }
         val active = prefs.activeVoiceName
         // Sizes follow the Voice format setting (read at bind time, so a
@@ -295,7 +349,7 @@ class VoiceListActivity : Activity() {
                     else RowSampleState.IDLE
             )
         })
-        val empty = filtered.isEmpty() && allEntries.isNotEmpty()
+        val empty = filtered.isEmpty() && catalogLoadFinished
         emptyView.visibility = if (empty) View.VISIBLE else View.GONE
         recycler.visibility = if (empty) View.GONE else View.VISIBLE
         // Language mode: warnings frame the voices; with no voices
@@ -348,7 +402,7 @@ class VoiceListActivity : Activity() {
         override fun onComplete(entry: VoiceCatalogEntry) {
             lastPercent.remove(entry.key)
             rowState.remove(entry.key)
-            installedKeys = manager.installedKeys()
+            refreshInstalled()
             if (prefs.activeVoiceName == null) {
                 prefs.activeVoiceName = entry.key
             }
@@ -372,6 +426,10 @@ class VoiceListActivity : Activity() {
     }
 
     private fun startDownload(entry: VoiceCatalogEntry) {
+        // Installed-only rows have no catalog URLs to download from;
+        // the adapter offers them no download action, this is the
+        // belt to that braces.
+        if (entry.isInstalledOnly) return
         rowState[entry.key] = RowOverlay(RowDownloadState.DOWNLOADING, 0, null)
         applyFilter()
         if (!manager.download(entry, downloadListener)) {
@@ -401,7 +459,7 @@ class VoiceListActivity : Activity() {
             val ok = manager.delete(entry.key)
             runOnUiThread {
                 if (!ok) return@runOnUiThread
-                installedKeys = manager.installedKeys()
+                refreshInstalled()
                 rowState.remove(entry.key)
                 applyFilter()
                 root.announceForAccessibility(
@@ -425,6 +483,8 @@ class VoiceListActivity : Activity() {
 
     /** Play sample toggles: tapping the playing row's Stop ends it. */
     private fun toggleSample(entry: VoiceCatalogEntry) {
+        // No hosted sample exists for an installed-only voice.
+        if (entry.isInstalledOnly) return
         if (sampleKey == entry.key && sampleState != RowSampleState.IDLE) {
             stopSample()
             applyFilter()

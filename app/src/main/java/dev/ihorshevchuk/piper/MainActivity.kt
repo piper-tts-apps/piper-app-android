@@ -17,6 +17,9 @@ import android.widget.Toolbar
 import androidx.activity.ComponentActivity
 import dev.ihorshevchuk.piper.tts.FileVoiceStore
 import dev.ihorshevchuk.piper.tts.VoiceInfo
+import dev.ihorshevchuk.piper.voicedownload.InstalledLanguageGroup
+import dev.ihorshevchuk.piper.voicedownload.InstalledVoice
+import dev.ihorshevchuk.piper.voicedownload.InstalledVoices
 import dev.ihorshevchuk.piper.voicedownload.LanguageCodes
 import dev.ihorshevchuk.piper.voicedownload.VoiceCatalogEntry
 import dev.ihorshevchuk.piper.voicedownload.VoiceDownloadManager
@@ -29,15 +32,22 @@ import java.util.Locale
  * App home screen: the unified voice list.
  *
  * - A Search field at the top: flat voice results across all languages
- *   (each row shows its language); tapping an installed result opens its
+ *   (each row shows its language), including installed voices the
+ *   catalog does not list; tapping an installed result opens its
  *   detail, not-installed results open the language's voices screen
  *   where the download action lives.
  * - "Installed languages": one row per language with installed voices -
  *   the visual label is the language name plus just the count, the
  *   accessibility label is "<language>, Installed voices: N".
- *   Tapping opens that language's voices screen, resolved through
- *   [LanguageCodes.resolve] so a community config code like
- *   "en-gb-x-rp" still lands on the catalog's "en_GB".
+ *   Grouping follows the catalog entry's language (a config that
+ *   says bare "es" for a catalog es_ES voice does not split the
+ *   group), falling back to the config code for voices the catalog
+ *   does not list; see [InstalledVoices]. Before the catalog loads
+ *   the config code is all there is, and the section regroups when
+ *   the catalog arrives. Tapping opens that language's voices
+ *   screen, resolved through [LanguageCodes.resolve] so a community
+ *   config code like "en-gb-x-rp" still lands on the catalog's
+ *   "en_GB".
  * - "All Languages": one row per catalog language (Japanese excluded),
  *   tapping opens the same per-language voices screen.
  * - Toolbar carries only Help and Settings (Import Model from Files
@@ -159,20 +169,20 @@ class MainActivity : ComponentActivity() {
         }.apply { isDaemon = true; start() }
     }
 
-    /** Installed voices grouped by canonical config language code. */
-    private fun installedGroups(): List<Pair<String, List<VoiceInfo>>> {
-        val byLanguage = LinkedHashMap<String, MutableList<VoiceInfo>>()
-        for (voice in installedVoices) {
-            val config = voice.configFile?.let(VoiceConfigParser::parse)
-            val rawCode = config?.languageCode
-                ?: voice.name.substringBefore('-')
-            byLanguage.getOrPut(LanguageCodes.canonical(rawCode)) { mutableListOf() }
-                .add(voice)
-        }
-        return byLanguage.entries
-            .map { it.key to it.value.toList() }
-            .sortedBy { languageDisplayName(it.first) }
-    }
+    /** Installed voices as plain data, config fields included. */
+    private fun installedInputs(): List<InstalledVoice> =
+        installedVoices.map { InstalledVoices.fromFiles(it.name, it.configFile) }
+
+    /**
+     * Installed voices grouped by language: the catalog entry's
+     * language when the catalog lists the voice, else its config
+     * code. Recomputed on every render, so the section regroups as
+     * soon as the catalog finishes loading (the load callback
+     * renders again).
+     */
+    private fun installedGroups(): List<InstalledLanguageGroup> =
+        InstalledVoices.groupByLanguage(installedInputs(), catalogEntries)
+            .sortedBy { languageDisplayName(it.languageCode) }
 
     // ------------------------------------------------------------------
     // Rendering (the whole content column is rebuilt; lists are small)
@@ -209,9 +219,10 @@ class MainActivity : ComponentActivity() {
         }
         content.addView(sectionHeader(getString(R.string.installed_languages)))
         val catalogCodes = catalogEntries.map { it.canonicalLanguageCode }.toSet()
-        for ((code, voices) in installedGroups()) {
+        for (group in installedGroups()) {
+            val code = group.languageCode
             val name = languageDisplayName(code)
-            val count = voices.size
+            val count = group.voiceNames.size
             content.addView(rowView(
                 visualText = "$name   $count",
                 // Sighted users see just the number; accessibility keeps
@@ -284,7 +295,12 @@ class MainActivity : ComponentActivity() {
             })
             return
         }
-        val results = VoiceListFilter.search(catalogEntries, query)
+        // Installed voices the catalog does not list are searchable
+        // too; they open their detail like any installed result.
+        val entries = InstalledVoices.withInstalledOnly(
+            catalogEntries, installedInputs()
+        )
+        val results = VoiceListFilter.search(entries, query)
         if (results.isEmpty()) {
             content.addView(TextView(this).apply {
                 text = getString(dev.ihorshevchuk.piper.voicedownload.R.string.no_voices_available)

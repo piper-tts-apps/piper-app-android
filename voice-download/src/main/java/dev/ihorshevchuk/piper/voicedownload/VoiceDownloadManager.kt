@@ -104,10 +104,16 @@ class VoiceDownloadManager(
      * under `<key>.encoder.onnx` / `<key>.decoder.onnx` INSTEAD of the
      * model file: the engine loads the pair from those names, so the
      * full model would be dead weight. Returns false (and calls
-     * nothing) when the voice is already installed or already
-     * downloading.
+     * nothing) when the voice is already installed, already
+     * downloading, or installed-only (no catalog URL).
      */
     fun download(entry: VoiceCatalogEntry, listener: Listener?): Boolean {
+        if (entry.isInstalledOnly || entry.onnxUrl.isEmpty()) {
+            // Synthesized row for an installed voice the catalog
+            // does not list: there is no URL to download from.
+            Log.i(TAG, "not downloadable (installed-only): ${entry.key}")
+            return false
+        }
         if (isInstalled(entry)) {
             Log.i(TAG, "already installed: ${entry.key}")
             return false

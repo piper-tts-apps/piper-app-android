@@ -157,7 +157,7 @@ class VoiceListAdapter(
                 R.string.voice_row_subtitle,
                 e.languageEnglish.ifEmpty { e.languageCode },
                 e.countryEnglish.ifEmpty { "–" },
-                e.quality,
+                e.quality.ifEmpty { "–" },
                 formatSize(rowData.displaySizeBytes)
             )
             // License line under the size, when the catalog provides a
@@ -197,6 +197,14 @@ class VoiceListAdapter(
                         R.string.voice_action_delete,
                         context.getString(R.string.voice_cd_delete, e.displayName)
                     ) { onDelete(e) })
+                }
+                e.isInstalledOnly -> {
+                    // Not in the catalog, so there is nothing to
+                    // download and no hosted sample to stream. The
+                    // row only exists while the voice is installed
+                    // (the list rebuilds from the installed set), so
+                    // this state is transient - offer no actions
+                    // rather than a download that cannot work.
                 }
                 rowData.downloadState == RowDownloadState.DOWNLOADING -> {
                     // The circular progress indicator, not a horizontal
