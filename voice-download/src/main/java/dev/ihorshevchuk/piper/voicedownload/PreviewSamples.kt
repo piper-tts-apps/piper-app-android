@@ -14,7 +14,23 @@ object PreviewSamples {
 
     /** Pure lookup, unit-testable. */
     fun sampleTextFor(samples: Map<String, String>, locale: Locale, default: String): String =
-        samples[locale.toString()] ?: default
+        samples[sampleKey(locale.language, locale.country)] ?: default
+
+    /**
+     * samples.json key for a language/country pair. Locale reports the
+     * legacy ISO codes "iw"/"in"/"ji" for Hebrew/Indonesian/Yiddish on
+     * older Android versions, while the bundled keys use the current
+     * "he"/"id"/"yi" codes, so normalize before lookup.
+     */
+    internal fun sampleKey(language: String, country: String): String {
+        val current = when (language) {
+            "iw" -> "he"
+            "in" -> "id"
+            "ji" -> "yi"
+            else -> language
+        }
+        return if (country.isEmpty()) current else "${current}_$country"
+    }
 
     /**
      * Parses a Samples.json document into code -> text. Empty map when
