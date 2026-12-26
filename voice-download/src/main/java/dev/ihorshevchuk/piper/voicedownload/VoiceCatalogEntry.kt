@@ -83,7 +83,17 @@ data class VoiceCatalogEntry(
     /** The INT8 ("Compact") build, when the catalog offers one. */
     val int8Variant: VoiceVariant? = null,
     /** The split (encoder/decoder) form of the standard model, when offered. */
-    val split: VoiceSplit? = null
+    val split: VoiceSplit? = null,
+    /**
+     * True for a synthesized entry standing in for an installed voice
+     * the catalog does not list (imported from files, or removed from
+     * the catalog after installing): [onnxUrl] is empty and there is
+     * no config or sample URL, only the files already on disk. Such
+     * rows offer the installed actions (preview, set active, delete)
+     * and never download or streamed-sample actions. See
+     * [InstalledVoices.withInstalledOnly].
+     */
+    val isInstalledOnly: Boolean = false
 ) {
     /** File name under the voices dir, e.g. "en_US-lessac-medium.onnx". */
     val modelFileName: String get() = "$key.onnx"
@@ -151,16 +161,21 @@ data class VoiceCatalogEntry(
     /**
      * Hosted sample audio for listening before installing:
      * `sample.mp3` in the same catalog directory as the model file.
+     * Empty for an installed-only entry, which has no catalog URLs.
      */
     val sampleUrl: String
-        get() = onnxUrl.substringBeforeLast("/") + "/sample.mp3"
+        get() = if (onnxUrl.isEmpty()) ""
+        else onnxUrl.substringBeforeLast("/") + "/sample.mp3"
 
     /**
      * Community sample (rhasspy piper-samples), used when the hosted
-     * sample is missing.
+     * sample is missing. Empty for an installed-only entry: its
+     * dataset/quality are not catalog coordinates, so no community
+     * sample path can be derived for it.
      */
     val fallbackSampleUrl: String
         get() {
+            if (isInstalledOnly) return ""
             val code = canonicalLanguageCode
             val family = code.substringBefore("_")
             return "https://rhasspy.github.io/piper-samples/samples/" +
