@@ -4,6 +4,17 @@ import dev.ihorshevchuk.piper.utils.SpeechMarker
 import dev.ihorshevchuk.piper.utils.SpeechMarkerType
 
 /**
+ * Receives range starts in the exact argument order of
+ * `SynthesisCallback.rangeStart(markerInFrames, start, end)` - frame
+ * first, then the character range. The service adapter forwards the
+ * three values positionally, so this order must never drift from the
+ * framework's.
+ */
+fun interface RangeStartSink {
+    fun rangeStart(markerInFrames: Int, start: Int, end: Int)
+}
+
+/**
  * Turns engine speech markers into `SynthesisCallback.rangeStart`
  * calls for one utterance.
  *
@@ -21,7 +32,7 @@ import dev.ihorshevchuk.piper.utils.SpeechMarkerType
  */
 class RangeStartDispatcher(
     private val textLength: Int,
-    private val emit: (start: Int, end: Int, frame: Int) -> Unit
+    private val sink: RangeStartSink
 ) {
     private val emitted = mutableSetOf<Triple<Int, Int, Int>>()
     private var lastFrame = 0
@@ -39,7 +50,7 @@ class RangeStartDispatcher(
             val frame = maxOf(marker.byteOffset / BYTES_PER_SAMPLE, lastFrame)
             if (!emitted.add(Triple(start, end, frame))) continue
             lastFrame = frame
-            emit(start, end, frame)
+            sink.rangeStart(frame, start, end)
         }
     }
 

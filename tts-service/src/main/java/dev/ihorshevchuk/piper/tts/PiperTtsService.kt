@@ -77,10 +77,15 @@ class PiperTtsService : TextToSpeechService() {
     private var preloadThread: Thread? = null
 
     override fun onCreate() {
-        super.onCreate()
+        // Initialize before super.onCreate(): TextToSpeechService
+        // probes the default language from its own onCreate, which
+        // calls back into onLoadLanguage/onIsLanguageAvailable and
+        // reads voiceStore. The base context is already attached at
+        // this point, so filesDir and SharedPreferences are safe.
         // Cheap on the main thread: no I/O beyond SharedPreferences.
         voiceStore = FileVoiceStore(File(filesDir, "voices").apply { mkdirs() })
         voicePrefs = VoicePrefs(this)
+        super.onCreate()
 
         // Heavy work - espeak-ng data staging (~25 MB first run) and voice
         // model load - stays off the main thread. onSynthesizeText loads
@@ -203,13 +208,14 @@ class PiperTtsService : TextToSpeechService() {
                     }
                 }
                 // Range callbacks for read-aloud highlighting: sentence
-                // and word markers become rangeStart(start, end, frame)
-                // with ranges into the exact request text. Gated like
-                // audio, so a stopped or superseded utterance reports no
-                // further ranges.
-                val ranges = RangeStartDispatcher(text.length) { start, end, frame ->
+                // and word markers become rangeStart calls with ranges
+                // into the exact request text. The sink mirrors the
+                // framework's (markerInFrames, start, end) order and
+                // forwards positionally. Gated like audio, so a stopped
+                // or superseded utterance reports no further ranges.
+                val ranges = RangeStartDispatcher(text.length) { frame, start, end ->
                     if (synthesisGate.shouldDeliver(token) && callback.hasStarted()) {
-                        callback.rangeStart(start, end, frame)
+                        callback.rangeStart(frame, start, end)
                     }
                 }
                 val onMarkers: (List<SpeechMarker>) -> Unit =
@@ -372,6 +378,21 @@ class PiperTtsService : TextToSpeechService() {
             variant ?: ""
         )
         return availability
+    }
+
+    override fun onIsValidVoiceName(voiceName: String): Int {
+        // Required alongside onGetVoices/onLoadVoice: setLanguage is
+        // implemented as setVoice(defaultVoiceNameFor(...)), and the
+        // default validity check parses the voice name as a locale
+        // tag - "en_US-amy-medium" yields an empty language, so every
+        // setLanguage reported LANG_NOT_SUPPORTED.
+        return try {
+            if (voiceStore.findVoice(voiceName) != null) TextToSpeech.SUCCESS
+            else TextToSpeech.ERROR
+        } catch (e: Exception) {
+            Log.w(TAG, "onIsValidVoiceName failed for $voiceName", e)
+            TextToSpeech.ERROR
+        }
     }
 
     override fun onLoadVoice(voiceName: String): Int {
