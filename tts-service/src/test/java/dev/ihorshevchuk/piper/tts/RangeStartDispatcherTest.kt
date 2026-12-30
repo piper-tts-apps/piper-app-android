@@ -11,7 +11,8 @@ import org.junit.Test
 /**
  * Marker-to-rangeStart conversion: byte offsets become sample frames,
  * ranges clamp to the request text, duplicates drop, frames never go
- * backwards.
+ * backwards. Captured triples are positional sink arguments in
+ * SynthesisCallback.rangeStart order: (markerInFrames, start, end).
  */
 class RangeStartDispatcherTest {
 
@@ -25,8 +26,8 @@ class RangeStartDispatcherTest {
     @Test
     fun `byte offset becomes frame offset`() {
         val emitted = mutableListOf<Triple<Int, Int, Int>>()
-        val dispatcher = RangeStartDispatcher(textLength = 20) { s, e, f ->
-            emitted += Triple(s, e, f)
+        val dispatcher = RangeStartDispatcher(textLength = 20) { frame, start, end ->
+            emitted += Triple(frame, start, end)
         }
 
         dispatcher.dispatch(
@@ -38,7 +39,7 @@ class RangeStartDispatcherTest {
         )
 
         assertEquals(
-            listOf(Triple(0, 12, 0), Triple(0, 5, 0), Triple(6, 12, 1000)),
+            listOf(Triple(0, 0, 12), Triple(0, 0, 5), Triple(1000, 6, 12)),
             emitted
         )
     }
@@ -46,8 +47,8 @@ class RangeStartDispatcherTest {
     @Test
     fun `ranges clamp to text and invalid ranges drop`() {
         val emitted = mutableListOf<Triple<Int, Int, Int>>()
-        val dispatcher = RangeStartDispatcher(textLength = 10) { s, e, f ->
-            emitted += Triple(s, e, f)
+        val dispatcher = RangeStartDispatcher(textLength = 10) { frame, start, end ->
+            emitted += Triple(frame, start, end)
         }
 
         dispatcher.dispatch(
@@ -59,21 +60,35 @@ class RangeStartDispatcherTest {
             )
         )
 
-        assertEquals(listOf(Triple(8, 10, 0)), emitted)
+        assertEquals(listOf(Triple(0, 8, 10)), emitted)
     }
 
     @Test
     fun `duplicates drop and frames never go backwards`() {
         val emitted = mutableListOf<Triple<Int, Int, Int>>()
-        val dispatcher = RangeStartDispatcher(textLength = 30) { s, e, f ->
-            emitted += Triple(s, e, f)
+        val dispatcher = RangeStartDispatcher(textLength = 30) { frame, start, end ->
+            emitted += Triple(frame, start, end)
         }
 
         dispatcher.dispatch(listOf(marker(0, 5, 4000)))
         dispatcher.dispatch(listOf(marker(0, 5, 4000)))
         dispatcher.dispatch(listOf(marker(6, 5, 2000)))
 
-        assertEquals(listOf(Triple(0, 5, 1000), Triple(6, 11, 1000)), emitted)
+        assertEquals(listOf(Triple(1000, 0, 5), Triple(1000, 6, 11)), emitted)
+    }
+
+    @Test
+    fun `sink arguments are frame start end in framework order`() {
+        // Distinct values per position, so any permutation fails:
+        // byteOffset 4000 -> frame 1000, range [6, 11).
+        val emitted = mutableListOf<Triple<Int, Int, Int>>()
+        val dispatcher = RangeStartDispatcher(textLength = 20) { frame, start, end ->
+            emitted += Triple(frame, start, end)
+        }
+
+        dispatcher.dispatch(listOf(marker(6, 5, 4000)))
+
+        assertEquals(listOf(Triple(1000, 6, 11)), emitted)
     }
 
     @Test
